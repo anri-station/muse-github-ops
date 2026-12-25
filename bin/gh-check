@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# GitHub route status check: connector MCP (if present) / gh CLI / git / SSH.
+# Prints no secrets. Usage: gh-check [owner/repo]
+set -u
+
+echo "== connector (MCP) =="
+if [ -x /opt/hatch/bin/github ]; then
+  /opt/hatch/bin/github status 2>&1 | python3 -c 'import json,sys
+try:
+    d=json.load(sys.stdin)
+    print("auth_status:", d.get("auth_status"), "| tools:", len(d.get("available_tools",[])))
+except Exception as e:
+    print("unparseable:", e)'
+  /opt/hatch/bin/github accounts 2>&1 | python3 -c 'import json,sys
+try:
+    d=json.load(sys.stdin)
+    for a in d.get("accounts",[]):
+        print("account:", a.get("display_name"), "default" if a.get("is_default") else "", "needs_reauth" if a.get("needs_reauth") else "")
+except Exception as e:
+    print("unparseable:", e)'
+else
+  echo "connector CLI not found (skip)"
+fi
+
+echo "== gh CLI =="
+if command -v gh >/dev/null; then
+  gh --version | head -1
+  gh auth status 2>&1 | head -3
+else
+  echo "gh: not installed"
+fi
+
+echo "== git / ssh =="
+git --version
+KEY="${GH_CHECK_SSH_KEY:-$HOME/.ssh/id_ed25519}"
+if [ -f "$KEY" ]; then
+  ssh -T -o BatchMode=yes -o ConnectTimeout=8 -i "$KEY" git@github.com 2>&1 | head -2
+else
+  echo "no SSH key at $KEY (skip)"
+fi
+
+if [ "${1:-}" != "" ]; then
+  echo "== public HEAD: $1 =="
+  git ls-remote "https://github.com/$1.git" HEAD 2>&1 | head -2
+fi

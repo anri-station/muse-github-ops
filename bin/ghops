@@ -1,0 +1,420 @@
+#!/usr/bin/env python3
+"""ghops: GitHub route router (connector MCP / gh CLI / git-public / browser-plan).
+
+Design (adopted patterns are noted per route):
+- Reads fall back: connector -> gh (if authenticated) -> git-public (public only).
+  A read that fails on one route is safe to retry on the next.
+- Writes do NOT fall back after an uncertain result (double-commit risk,
+  same rule as write routers for social APIs). Stop and report instead.
+- Repository creation/settings are browser work: the connector's GitHub App
+  returns 403 for create_repository, so this router never tries it there.
+  It emits a browser task plan instead (or uses gh when authenticated).
+- Explicit target everywhere (-R style): owner/repo is a required argument,
+  never inferred from the current directory.
+- Structured output only: every command prints one JSON receipt.
+- Search exclusion queries use the `--` separator on the gh route
+  (adopted from aaddrick/gh-cli-search, MIT).
+- Non-interactive flags only; no prompts, no token handling, no secrets.
+- Writes are dry-run by default; execution needs --yes.
+"""
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+
+CONNECTOR = os.environ.get("GHOPS_CONNECTOR", "/opt/hatch/bin/github")
+
+
+def run(cmd, timeout=60):
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return p.returncode, p.stdout.strip(), p.stderr.strip()
+    except Exception as e:  # noqa: BLE001
+        return 1, "", str(e)
+
+
+def receipt(op, route, ok, data=None, error=None, tried=None):
+    out = {"op": op, "route": route, "ok": ok}
+    if tried:
+        out["tried"] = tried
+    if data is not None:
+        out["data"] = data
+    if error:
+        out["error"] = error
+    print(json.dumps(out, ensure_ascii=False, indent=2))
+    return 0 if ok else 1
+
+
+# --- route probes -----------------------------------------------------------
+
+def connector_ready():
+    if not os.path.exists(CONNECTOR):
+        return False
+    rc, out, _ = run([CONNECTOR, "status"], timeout=30)
+    if rc != 0:
+        return False
+    try:
+        return json.loads(out).get("auth_status") == "connected"
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def gh_ready():
+    if not shutil.which("gh"):
+        return False
+    rc, _, _ = run(["gh", "auth", "status"], timeout=30)
+    return rc == 0
+
+
+def connector_read(tool, args):
+    rc, out, err = run([CONNECTOR, "call-read-tool", "--name", tool,
+                        "--arguments-json", json.dumps(args)], timeout=90)
+    if rc != 0:
+        raise RuntimeError(err or out or f"connector {tool} failed")
+    d = json.loads(out)
+    content = d.get("result", {}).get("content", [])
+    for item in content:
+        if "resource" in item:
+            return item["resource"].get("text", "")
+    text = content[0].get("text", "") if content else ""
+    try:
+        return json.loads(text)
+    except Exception:  # noqa: BLE001
+        return text
+
+
+def gh_json(args):
+    rc, out, err = run(["gh"] + args, timeout=90)
+    if rc != 0:
+        raise RuntimeError(err or out or "gh failed")
+    return json.loads(out) if out else None
+
+
+def git_public_head(owner_repo):
+    rc, out, err = run(["git", "ls-remote", f"https://github.com/{owner_repo}.git", "HEAD"],
+                       timeout=60)
+    if rc != 0 or not out:
+        raise RuntimeError(err or "ls-remote failed (private or missing?)")
+    return out.split()[0]
+
+
+def git_public_file(owner_repo, path, branch=None):
+    with tempfile.TemporaryDirectory() as td:
+        cmd = ["git", "clone", "-q", "--depth", "1"]
+        if branch:
+            cmd += ["--branch", branch]
+        cmd += [f"https://github.com/{owner_repo}.git", td + "/r"]
+        rc, _, err = run(cmd, timeout=180)
+        if rc != 0:
+            raise RuntimeError(err or "clone failed")
+        full = os.path.join(td, "r", path)
+        if not os.path.isfile(full):
+            raise RuntimeError(f"path not found: {path}")
+        with open(full, encoding="utf-8", errors="replace") as f:
+            return f.read()
+
+
+def split_repo(s):
+    parts = s.split("/")
+    if len(parts) != 2 or not all(parts):
+        raise SystemExit(f"expected owner/repo, got: {s}")
+    return parts
+
+
+# --- read operations with fallback ------------------------------------------
+
+def read_with_fallback(op, attempts):
+    """attempts: list of (route_name, callable). Reads may fall back."""
+    tried = []
+    for route, fn in attempts:
+        try:
+            data = fn()
+            return receipt(op, route, True, data=data, tried=tried or None)
+        except Exception as e:  # noqa: BLE001
+            tried.append({"route": route, "error": str(e)[:300]})
+    return receipt(op, None, False, error="all routes failed", tried=tried)
+
+
+def cmd_status(_args):
+    data = {
+        "connector": connector_ready(),
+        "gh_authenticated": gh_ready(),
+        "gh_installed": bool(shutil.which("gh")),
+        "git": shutil.which("git") is not None,
+        "policy": {
+            "reads": "connector -> gh -> git-public (fallback allowed)",
+            "writes": "single route, no fallback after uncertain result",
+            "create/settings": "browser plan (connector create is 403 by design)",
+        },
+    }
+    return receipt("status", "local", True, data=data)
+
+
+def cmd_repo_view(args):
+    owner, repo = split_repo(args.repo)
+    attempts = []
+    if connector_ready():
+        attempts.append(("connector", lambda: connector_read(
+            "search_repositories", {"query": f"repo:{owner}/{repo}"})))
+    if gh_ready():
+        attempts.append(("gh", lambda: gh_json(
+            ["repo", "view", args.repo, "--json",
+             "name,description,isPrivate,defaultBranchRef,stargazerCount,forkCount,url"])))
+    attempts.append(("git-public", lambda: {"head": git_public_head(args.repo),
+                                            "visibility": "public (ls-remote ok)"}))
+    return read_with_fallback("repo-view", attempts)
+
+
+def cmd_read_file(args):
+    owner, repo = split_repo(args.repo)
+    attempts = []
+    if connector_ready():
+        a = {"owner": owner, "repo": repo, "path": args.path}
+        if args.branch:
+            a["branch"] = args.branch
+        attempts.append(("connector", lambda: connector_read("get_file_contents", a)))
+    if gh_ready():
+        attempts.append(("gh", lambda: _gh_file(args)))
+    attempts.append(("git-public", lambda: git_public_file(args.repo, args.path, args.branch)))
+    return read_with_fallback("read-file", attempts)
+
+
+def _gh_file(args):
+    import base64
+    q = f"repos/{args.repo}/contents/{args.path}"
+    if args.branch:
+        q += f"?ref={args.branch}"
+    rc, out, err = run(["gh", "api", q, "--jq", ".content"], timeout=90)
+    if rc != 0:
+        raise RuntimeError(err or "gh api failed")
+    return base64.b64decode(out).decode("utf-8", "replace")
+
+
+def cmd_tree(args):
+    owner, repo = split_repo(args.repo)
+    attempts = []
+    if gh_ready():
+        branch = args.branch or "HEAD"
+        attempts.append(("gh", lambda: _gh_tree(args, branch)))
+    if connector_ready():
+        # No tree tool in the MCP catalog; list_commits proves existence,
+        # then git-public/clone gives the tree for public repos.
+        attempts.append(("git-public", lambda: _git_tree(args)))
+    else:
+        attempts.append(("git-public", lambda: _git_tree(args)))
+    return read_with_fallback("tree", attempts)
+
+
+def _gh_tree(args, branch):
+    rc, out, err = run(["gh", "api",
+                        f"repos/{args.repo}/git/trees/{branch}?recursive=1",
+                        "--jq", ".tree[].path"], timeout=90)
+    if rc != 0:
+        raise RuntimeError(err or "gh api tree failed")
+    return out.splitlines()
+
+
+def _git_tree(args):
+    with tempfile.TemporaryDirectory() as td:
+        cmd = ["git", "clone", "-q", "--depth", "1"]
+        if args.branch:
+            cmd += ["--branch", args.branch]
+        cmd += [f"https://github.com/{args.repo}.git", td + "/r"]
+        rc, _, err = run(cmd, timeout=180)
+        if rc != 0:
+            raise RuntimeError(err or "clone failed")
+        paths = []
+        for root, dirs, files in os.walk(td + "/r"):
+            dirs[:] = [d for d in dirs if d != ".git"]
+            for f in files:
+                paths.append(os.path.relpath(os.path.join(root, f), td + "/r"))
+        return sorted(paths)
+
+
+SEARCH_TOOLS = {
+    "repos": "search_repositories",
+    "issues": "search_issues",
+    "prs": "search_pull_requests",
+    "code": "search_code",
+    "commits": "search_commits",
+}
+
+
+def cmd_search(args):
+    query = " ".join(args.query)
+    attempts = []
+    if connector_ready():
+        attempts.append(("connector", lambda: connector_read(
+            SEARCH_TOOLS[args.kind], {"query": query})))
+    if gh_ready():
+        # `--` separator: exclusion qualifiers like -label:bug must not be
+        # parsed as flags (adopted from aaddrick/gh-cli-search).
+        attempts.append(("gh", lambda: _gh_search(args, query)))
+    if not attempts:
+        return receipt("search", None, False,
+                       error="no search route: connector not connected and gh not authenticated")
+    return read_with_fallback("search", attempts)
+
+
+def _gh_search(args, query):
+    fields = {
+        "repos": "fullName,description,stargazersCount,updatedAt",
+        "issues": "number,title,state,url",
+        "prs": "number,title,state,url",
+        "code": "path,repository",
+        "commits": "sha,commit",
+    }[args.kind]
+    rc, out, err = run(["gh", "search", args.kind, "--json", fields,
+                        "--limit", str(args.limit), "--", query], timeout=90)
+    if rc != 0:
+        raise RuntimeError(err or "gh search failed")
+    return json.loads(out) if out else []
+
+
+def cmd_issues(args):
+    owner, repo = split_repo(args.repo)
+    attempts = []
+    if connector_ready():
+        attempts.append(("connector", lambda: connector_read(
+            "list_issues", {"owner": owner, "repo": repo})))
+    if gh_ready():
+        attempts.append(("gh", lambda: gh_json(
+            ["issue", "list", "-R", args.repo, "--json", "number,title,state,url"])))
+    return read_with_fallback("issues", attempts)
+
+
+def cmd_prs(args):
+    owner, repo = split_repo(args.repo)
+    attempts = []
+    if connector_ready():
+        attempts.append(("connector", lambda: connector_read(
+            "list_pull_requests", {"owner": owner, "repo": repo})))
+    if gh_ready():
+        attempts.append(("gh", lambda: gh_json(
+            ["pr", "list", "-R", args.repo, "--json", "number,title,state,url"])))
+    return read_with_fallback("prs", attempts)
+
+
+# --- write / plan operations (no fallback after uncertainty) ----------------
+
+def cmd_create_plan(args):
+    owner, repo = split_repo(args.repo)
+    plan = {
+        "repo": args.repo,
+        "visibility": "private" if args.private else "public",
+        "description": args.description or "",
+        "route": "browser",
+        "why_not_connector": "GitHub App create_repository returns 403 (measured repeatedly)",
+        "browser_steps": [
+            "Sign in with the saved GitHub login for the owner account",
+            "Open https://github.com/new",
+            f"Owner={owner}, name={repo}, visibility={'Private' if args.private else 'Public'}",
+            "Do NOT initialize README/.gitignore/license (keep empty for snapshot push)",
+            "Set Description at creation time",
+            "Topics cannot be set on an empty repo; add them after the first push",
+        ],
+        "then": "ghops push-snapshot (connector) -> verify -> browser topics",
+        "gh_alternative": "gh repo create (only when gh is authenticated; "
+                          f"currently authenticated={gh_ready()})",
+    }
+    return receipt("create-plan", "browser-plan", True, data=plan)
+
+
+def cmd_push_snapshot(args):
+    owner, repo = split_repo(args.repo)
+    source = os.path.abspath(args.source_dir)
+    if not os.path.isdir(source):
+        return receipt("push-snapshot", None, False, error=f"source dir missing: {source}")
+    paths = [p for p in args.paths.split(",") if p]
+    bad = [p for p in paths if ".muse-github-snapshot-sync.json" in p]
+    if bad:
+        return receipt("push-snapshot", None, False,
+                       error=f"sync records must never be pushed: {bad}")
+    missing = [p for p in paths if not os.path.isfile(os.path.join(source, p))]
+    if missing:
+        return receipt("push-snapshot", None, False, error=f"missing files: {missing}")
+    if not args.yes:
+        return receipt("push-snapshot", "connector", True, data={
+            "dry_run": True, "repo": args.repo, "branch": args.branch,
+            "source_dir": source, "paths": paths, "message": args.message,
+            "note": "re-run with --yes to execute; writes never fall back",
+        })
+    if not connector_ready():
+        return receipt("push-snapshot", None, False,
+                       error="connector not connected; not falling back for a write")
+    with tempfile.NamedTemporaryFile("wb", delete=False) as f:
+        for p in paths:
+            f.write(p.encode() + b"\0")
+        manifest = f.name
+    try:
+        rc, out, err = run([CONNECTOR, "push-files", "--owner", owner, "--repo", repo,
+                            "--branch", args.branch, "--message", args.message,
+                            "--source-dir", source, "--paths-file", manifest],
+                           timeout=300)
+    finally:
+        os.unlink(manifest)
+    if rc != 0:
+        return receipt("push-snapshot", "connector", False,
+                       error=(err or out)[:500],
+                       data={"note": "outcome may be uncertain; read back before any retry"})
+    return receipt("push-snapshot", "connector", True, data=json.loads(out))
+
+
+def cmd_pr_gate(args):
+    """Pre-merge gate: diff stat + checks must be seen before merging.
+    Adopted from PR-reviewer style skills, without the review specialization."""
+    split_repo(args.repo)
+    attempts = []
+    if connector_ready():
+        owner, repo = split_repo(args.repo)
+        attempts.append(("connector", lambda: connector_read(
+            "pull_request_read",
+            {"owner": owner, "repo": repo, "pullNumber": args.number, "method": "get"})))
+    if gh_ready():
+        attempts.append(("gh", lambda: {
+            "diff_stat": run(["gh", "pr", "diff", str(args.number), "-R", args.repo,
+                              "--stat"], timeout=90)[1],
+            "checks": run(["gh", "pr", "checks", str(args.number), "-R", args.repo],
+                          timeout=90)[1],
+        }))
+    if not attempts:
+        return receipt("pr-gate", None, False, error="no route available")
+    return read_with_fallback("pr-gate", attempts)
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="ghops", description=__doc__.splitlines()[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("status").set_defaults(fn=cmd_status)
+
+    p = sub.add_parser("repo-view"); p.add_argument("repo"); p.set_defaults(fn=cmd_repo_view)
+    p = sub.add_parser("read-file"); p.add_argument("repo"); p.add_argument("path")
+    p.add_argument("--branch"); p.set_defaults(fn=cmd_read_file)
+    p = sub.add_parser("tree"); p.add_argument("repo"); p.add_argument("--branch")
+    p.set_defaults(fn=cmd_tree)
+    p = sub.add_parser("search"); p.add_argument("kind", choices=list(SEARCH_TOOLS))
+    p.add_argument("query", nargs="+"); p.add_argument("--limit", type=int, default=20)
+    p.set_defaults(fn=cmd_search)
+    p = sub.add_parser("issues"); p.add_argument("repo"); p.set_defaults(fn=cmd_issues)
+    p = sub.add_parser("prs"); p.add_argument("repo"); p.set_defaults(fn=cmd_prs)
+    p = sub.add_parser("pr-gate"); p.add_argument("repo"); p.add_argument("number", type=int)
+    p.set_defaults(fn=cmd_pr_gate)
+    p = sub.add_parser("create-plan"); p.add_argument("repo")
+    p.add_argument("--private", action="store_true"); p.add_argument("--description")
+    p.set_defaults(fn=cmd_create_plan)
+    p = sub.add_parser("push-snapshot"); p.add_argument("repo")
+    p.add_argument("--source-dir", required=True); p.add_argument("--paths", required=True,
+                   help="comma-separated repo-relative paths")
+    p.add_argument("--branch", default="main"); p.add_argument("--message", required=True)
+    p.add_argument("--yes", action="store_true"); p.set_defaults(fn=cmd_push_snapshot)
+
+    args = ap.parse_args()
+    sys.exit(args.fn(args))
+
+
+if __name__ == "__main__":
+    main()
